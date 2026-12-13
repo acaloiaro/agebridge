@@ -1,0 +1,103 @@
+name: Release
+
+on:
+  push:
+    branches:
+      - "**"
+
+concurrency:
+  group: release-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  xcframework:
+    runs-on: macos-15
+    if: ${{ !startsWith(github.event.head_commit.message, 'chore(release)') }}
+    env:
+      FORGEJO_URL: https://code.adriano.fyi
+      FORGEJO_REPO: me/agebridge
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+
+      - name: Install tools
+        run: |
+          brew install age
+          go install github.com/caarlos0/svu/v3@latest
+          go install github.com/git-chglog/git-chglog/cmd/git-chglog@v0.15.4
+          echo "$(go env GOPATH)/bin" >> "$GITHUB_PATH"
+
+      - name: Run Go tests
+        run: go test ./...
+
+      - name: Build xcframework
+        id: build
+        run: |
+          checksum=$(scripts/build-xcframework.sh | tail -n 1)
+          echo "checksum=$checksum" >> "$GITHUB_OUTPUT"
+
+      - name: Run Swift tests
+        env:
+          AGEBRIDGE_XCFRAMEWORK: build/AgeBridgeCore.xcframework
+        run: swift test
+
+      - name: Detect version bump
+        id: ver
+        if: github.ref == 'refs/heads/main'
+        run: |
+          OLD=$(svu current --tag.prefix="")
+          NEW=$(svu next --tag.prefix="")
+          if [ "$OLD" = "$NEW" ]; then
+            echo "bump=false" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+          echo "bump=true" >> "$GITHUB_OUTPUT"
+          echo "new=$NEW" >> "$GITHUB_OUTPUT"
+
+      - name: Bump version and generate changelog
+        id: bump
+        if: steps.ver.outputs.bump == 'true'
+        run: |
+          git config user.email "actions@code.adriano.fyi"
+          git config user.name "GitHub Actions"
+          sed -i '' "s/^let releaseVersion = .*/let releaseVersion = \"${{ steps.ver.outputs.new }}\"/" Package.swift
+          sed -i '' "s/^let releaseChecksum = .*/let releaseChecksum = \"${{ steps.build.outputs.checksum }}\"/" Package.swift
+          git-chglog --next-tag="v${{ steps.ver.outputs.new }}" > CHANGELOG.md
+          git-chglog --next-tag="v${{ steps.ver.outputs.new }}" "v${{ steps.ver.outputs.new }}" > release-notes.md
+          git add Package.swift CHANGELOG.md
+          git commit -m "chore(release): v${{ steps.ver.outputs.new }}"
+          echo "sha=$(git rev-parse HEAD)" >> "$GITHUB_OUTPUT"
+
+      - name: Push release commit
+        if: steps.ver.outputs.bump == 'true'
+        env:
+          TOKEN: ${{ secrets.FORGEJO_TOKEN }}
+        run: |
+          git push "https://oauth2:${TOKEN}@code.adriano.fyi/${FORGEJO_REPO}.git" HEAD:main
+
+      - name: Publish release
+        if: steps.ver.outputs.bump == 'true'
+        env:
+          TOKEN: ${{ secrets.FORGEJO_TOKEN }}
+          VERSION: ${{ steps.ver.outputs.new }}
+          SHA: ${{ steps.bump.outputs.sha }}
+        run: |
+          body=$(jq -n \
+            --arg tag "v${VERSION}" \
+            --arg sha "$SHA" \
+            --rawfile notes release-notes.md \
+            '{tag_name: $tag, target_commitish: $sha, name: $tag, body: $notes}')
+          release_id=$(curl -fsS -X POST \
+            -H "Authorization: token ${TOKEN}" \
+            -H "Content-Type: application/json" \
+            -d "$body" \
+            "${FORGEJO_URL}/api/v1/repos/${FORGEJO_REPO}/releases" | jq -r .id)
+          curl -fsS -X POST \
+            -H "Authorization: token ${TOKEN}" \
+            -F "attachment=@build/AgeBridgeCore.xcframework.zip" \
+            "${FORGEJO_URL}/api/v1/repos/${FORGEJO_REPO}/releases/${release_id}/assets?name=AgeBridgeCore.xcframework.zip"
