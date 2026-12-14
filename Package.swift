@@ -2,8 +2,8 @@
 import Foundation
 import PackageDescription
 
-let releaseVersion = "0.0.0"
-let releaseChecksum = "0000000000000000000000000000000000000000000000000000000000000000"
+let releaseVersion = "0.1.0"
+let releaseChecksum = "ed81802b1bd71c5c7af809ca1d9d167ff5eb8652211a640f6f51a9920c061878"
 
 let localXCFramework = ProcessInfo.processInfo.environment["AGEBRIDGE_XCFRAMEWORK"]
 
